@@ -20,18 +20,22 @@ PATH.parent.mkdir(parents=True, exist_ok=True)
 db = sqlite3.connect(PATH)
 db.row_factory = sqlite3.Row
 db.execute('CREATE TABLE IF NOT EXISTS voices (id INTEGER PRIMARY KEY AUTOINCREMENT, file_id TEXT NOT NULL, unique_id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, uses INTEGER NOT NULL DEFAULT 0)')
-db.commit()
+with db:
+    if 'author' not in {r['name'] for r in db.execute('PRAGMA table_info(voices)')}:
+        db.execute("ALTER TABLE voices ADD COLUMN author TEXT NOT NULL DEFAULT ''")
 dp = Dispatcher(storage=MemoryStorage())
 class Edit(StatesGroup):
     voice = State()
     title = State()
+    author = State()
+    edit_author = State()
     rename = State()
     delete = State()
     confirm = State()
     replace = State()
     restore = State()
 
-MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='➕ Добавить'), KeyboardButton(text='✏️ Переименовать')],[KeyboardButton(text='🔄 Заменить'),KeyboardButton(text='🗑 Удалить')],[KeyboardButton(text='📋 Список'),KeyboardButton(text='📊 Статистика')],[KeyboardButton(text='💾 Резервная копия'),KeyboardButton(text='📥 Восстановить')],[KeyboardButton(text='Отмена')]],resize_keyboard=True)
+MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='➕ Добавить'), KeyboardButton(text='✏️ Переименовать')],[KeyboardButton(text='🔄 Заменить'),KeyboardButton(text='🗑 Удалить')],[KeyboardButton(text='📋 Список'),KeyboardButton(text='📊 Статистика')],[KeyboardButton(text='💾 Резервная копия'),KeyboardButton(text='📥 Восстановить')],[KeyboardButton(text='👤 Изменить автора')],[KeyboardButton(text='Отмена')]],resize_keyboard=True)
 
 def admin(m): return m.chat.type == 'private' and m.from_user and m.from_user.id == ADMIN
 
@@ -70,7 +74,17 @@ async def receive(m:Message,state:FSMContext):
 async def title(m:Message,state:FSMContext):
     t=m.text.strip()
     if not 1<=len(t)<=200: await m.answer('Название должно содержать 1–200 символов.'); return
+    await state.update_data(title=t)
+    await state.set_state(Edit.author)
+    await m.answer('Введите автора (до 80 символов) или напишите Пропустить.')
+
+@dp.message(Edit.author,F.chat.type=='private',F.from_user.id==ADMIN,F.text)
+async def author(m:Message,state:FSMContext):
+    a=m.text.strip()
+    if a.casefold()=='пропустить': a=''
+    elif not 1<=len(a)<=80: await m.answer('Автор: 1–80 символов или Пропустить.'); return
     d=await state.get_data()
+    t=d['title']
     try:
         with db:
             db.execute('BEGIN IMMEDIATE')
@@ -79,11 +93,11 @@ async def title(m:Message,state:FSMContext):
                 if row['id'] != i:
                     break
                 i += 1
-            db.execute('INSERT INTO voices(id,file_id,unique_id,title) VALUES(?,?,?,?)', (i,d['file_id'],d['unique_id'],t))
+            db.execute('INSERT INTO voices(id,file_id,unique_id,title,author) VALUES(?,?,?,?,?)', (i,d['file_id'],d['unique_id'],t,a))
     except sqlite3.IntegrityError: await state.clear(); await m.answer('Дубликат.'); return
-    await state.clear(); await m.answer(f'Добавлено: /{i} — {t}',reply_markup=MENU)
+    await state.clear(); await m.answer(f'Добавлено: /{i} — {t}' + (f'\nАвтор: {a}' if a else ''),reply_markup=MENU)
 
-@dp.message(F.chat.type=='private',F.from_user.id==ADMIN,F.text.in_({'✏️ Переименовать','🔄 Заменить','🗑 Удалить'}))
+@dp.message(F.chat.type=='private',F.from_user.id==ADMIN,F.text.in_({'✏️ Переименовать','🔄 Заменить','🗑 Удалить','👤 Изменить автора'}))
 async def edit(m:Message,state:FSMContext):
     await state.clear(); await state.update_data(action=m.text); await state.set_state(Edit.delete); await m.answer('Введите номер записи, например 12.')
 
@@ -94,6 +108,7 @@ async def choose(m:Message,state:FSMContext):
     if not r: await m.answer('Запись не найдена.'); return
     d=await state.get_data(); await state.update_data(id=r['id'])
     if d['action']=='✏️ Переименовать': await state.set_state(Edit.rename); await m.answer('Введите новое название.')
+    elif d['action']=='👤 Изменить автора': await state.set_state(Edit.edit_author); await m.answer('Введите автора или Пропустить, чтобы убрать автора.')
     elif d['action']=='🔄 Заменить': await state.set_state(Edit.replace); await m.answer('Пришлите новое голосовое.')
     else: await state.set_state(Edit.confirm); await m.answer(f"Удалить /{r['id']} — {r['title']}? Напишите УДАЛИТЬ или Отмена.")
 
@@ -102,6 +117,14 @@ async def rename(m:Message,state:FSMContext):
     t=m.text.strip()
     if not 1<=len(t)<=200: await m.answer('Название: 1–200 символов.'); return
     d=await state.get_data(); write('UPDATE voices SET title=? WHERE id=?',(t,d['id'])); await state.clear(); await m.answer('Название обновлено.')
+
+@dp.message(Edit.edit_author,F.chat.type=='private',F.from_user.id==ADMIN,F.text)
+async def edit_author(m:Message,state:FSMContext):
+    a=m.text.strip()
+    if a.casefold()=='пропустить': a=''
+    elif not 1<=len(a)<=80: await m.answer('Автор: 1–80 символов или Пропустить.'); return
+    d=await state.get_data(); write('UPDATE voices SET author=? WHERE id=?',(a,d['id']))
+    await state.clear(); await m.answer('Автор обновлён.',reply_markup=MENU)
 
 @dp.message(Edit.replace,F.chat.type=='private',F.from_user.id==ADMIN,F.voice)
 async def replace(m:Message,state:FSMContext):
@@ -116,7 +139,7 @@ async def delete(m:Message,state:FSMContext):
 
 @dp.message(F.chat.type=='private',F.from_user.id==ADMIN,F.text=='💾 Резервная копия')
 async def backup(m:Message):
-    payload={'version':1,'voices':[dict(r) for r in rows()], 'sequence':db.execute("SELECT seq FROM sqlite_sequence WHERE name='voices'").fetchone()}
+    payload={'version':2,'voices':[dict(r) for r in rows()], 'sequence':db.execute("SELECT seq FROM sqlite_sequence WHERE name='voices'").fetchone()}
     payload['sequence']=payload['sequence'][0] if payload['sequence'] else 0
     await m.answer_document(BufferedInputFile(json.dumps(payload,ensure_ascii=False).encode(),filename='voices-backup.json'))
 
@@ -130,17 +153,19 @@ async def restore(m:Message,state:FSMContext,bot:Bot):
     if not m.document.file_size or m.document.file_size>5_000_000: await m.answer('Файл слишком большой.'); return
     try:
         f=await bot.download(m.document); p=json.load(f)
-        if p['version']!=1 or not isinstance(p['voices'],list): raise ValueError()
+        if p['version'] not in (1,2) or not isinstance(p['voices'],list): raise ValueError()
         vals=[]
         for r in p['voices']:
             i,u=r['id'],r['uses']; t,a,b=r['title'],r['file_id'],r['unique_id']
             if type(i)!=int or not 0<i<10**15 or type(u)!=int or not 0<=u<10**15 or not all(isinstance(x,str) and 0<len(x)<=n for x,n in [(t,200),(a,1024),(b,1024)]): raise ValueError()
-            vals.append((i,a,b,t,u))
+            author=r.get('author','')
+            if not isinstance(author,str) or len(author)>80: raise ValueError()
+            vals.append((i,a,b,t,u,author))
         seq=p['sequence']
         if type(seq)!=int or not 0<=seq<10**15: raise ValueError()
         with db:
             if rows(): raise ValueError()
-            db.executemany('INSERT INTO voices(id,file_id,unique_id,title,uses) VALUES(?,?,?,?,?)',vals)
+            db.executemany('INSERT INTO voices(id,file_id,unique_id,title,uses,author) VALUES(?,?,?,?,?,?)',vals)
             seq=max([seq]+[v[0] for v in vals]); db.execute("DELETE FROM sqlite_sequence WHERE name='voices'"); db.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('voices',?)",(seq,))
     except Exception: await m.answer('Не удалось восстановить: неверная копия или ошибка загрузки.'); return
     await state.clear(); await m.answer(f'Восстановлено записей: {len(vals)}. Используйте копию от этого же бота.')
@@ -154,7 +179,7 @@ async def listing(m,top=False):
     if not r: await m.answer('Библиотека пока пуста.'); return
     chunk=''
     for x in r:
-        line=f"/{x['id']} — {x['title']} ({x['uses']})\n"
+        line=f"/{x['id']} — {display_title(x)} ({x['uses']})\n"
         if len(chunk)+len(line)>3500: await m.answer(chunk); chunk=''
         chunk+=line
     if chunk: await m.answer(chunk)
@@ -179,12 +204,23 @@ async def number(m:Message,bot:Bot):
     if len(cmd)>1 and cmd[1].lower()!=(await bot.me()).username.lower(): return
     await send(m,get(int(cmd[0])))
 
+def display_title(r):
+    return r['title'] + (f" [{r['author']}]" if r['author'] else '')
+
+def inline_title(r):
+    suffix = f"{r['author']} · ♪ {r['uses']}" if r['author'] else f"♪ {r['uses']}"
+    return f"{r['title']} — {suffix}"
+
+def matches_query(r, query):
+    haystack=f"{r['title']} {r['author']}".casefold()
+    return all(word in haystack or word==str(r['id']) or word==f"/{r['id']}" for word in query.casefold().split())
+
 @dp.inline_query()
 async def inline(q:InlineQuery):
     query=q.query.strip().casefold(); offset=int(q.offset) if q.offset.isascii() and q.offset.isdigit() and len(q.offset)<8 else 0
-    matches=[r for r in rows() if query in r['title'].casefold() or query==str(r['id'])]
+    matches=[r for r in rows() if matches_query(r,query)]
     page=matches[offset:offset+50]
-    await q.answer([InlineQueryResultCachedVoice(id=str(r['id']),voice_file_id=r['file_id'],title=r['title']) for r in page],cache_time=0,next_offset=str(offset+50) if offset+50<len(matches) else '')
+    await q.answer([InlineQueryResultCachedVoice(id=str(r['id']),voice_file_id=r['file_id'],title=inline_title(r)) for r in page],cache_time=0,next_offset=str(offset+50) if offset+50<len(matches) else '')
 
 @dp.chosen_inline_result()
 async def chosen(c:ChosenInlineResult):
