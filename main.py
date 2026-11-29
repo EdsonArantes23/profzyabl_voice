@@ -71,7 +71,15 @@ async def title(m:Message,state:FSMContext):
     t=m.text.strip()
     if not 1<=len(t)<=200: await m.answer('Название должно содержать 1–200 символов.'); return
     d=await state.get_data()
-    try: i=write('INSERT INTO voices(file_id,unique_id,title) VALUES(?,?,?)',(d['file_id'],d['unique_id'],t)).lastrowid
+    try:
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            i = 1
+            for row in db.execute('SELECT id FROM voices WHERE id > 0 ORDER BY id'):
+                if row['id'] != i:
+                    break
+                i += 1
+            db.execute('INSERT INTO voices(id,file_id,unique_id,title) VALUES(?,?,?,?)', (i,d['file_id'],d['unique_id'],t))
     except sqlite3.IntegrityError: await state.clear(); await m.answer('Дубликат.'); return
     await state.clear(); await m.answer(f'Добавлено: /{i} — {t}',reply_markup=MENU)
 
