@@ -1,0 +1,194 @@
+import asyncio
+import logging
+import os
+import re
+import sqlite3
+import tempfile
+import json
+from pathlib import Path
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (Message, InlineQuery, InlineQueryResultCachedVoice, ChosenInlineResult, ReplyKeyboardMarkup, KeyboardButton, BufferedInputFile)
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+
+TOKEN = os.environ['BOT_TOKEN']
+ADMIN = int(os.environ['ADMIN_ID'])
+PATH = Path(os.getenv('DATABASE_PATH', 'data/voices.db'))
+PATH.parent.mkdir(parents=True, exist_ok=True)
+db = sqlite3.connect(PATH)
+db.row_factory = sqlite3.Row
+db.execute('CREATE TABLE IF NOT EXISTS voices (id INTEGER PRIMARY KEY AUTOINCREMENT, file_id TEXT NOT NULL, unique_id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, uses INTEGER NOT NULL DEFAULT 0)')
+db.commit()
+dp = Dispatcher(storage=MemoryStorage())
+class Edit(StatesGroup):
+    voice = State()
+    title = State()
+    rename = State()
+    delete = State()
+    confirm = State()
+    replace = State()
+    restore = State()
+
+MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='➕ Добавить'), KeyboardButton(text='✏️ Переименовать')],[KeyboardButton(text='🔄 Заменить'),KeyboardButton(text='🗑 Удалить')],[KeyboardButton(text='📋 Список'),KeyboardButton(text='📊 Статистика')],[KeyboardButton(text='💾 Резервная копия'),KeyboardButton(text='📥 Восстановить')],[KeyboardButton(text='Отмена')]],resize_keyboard=True)
+
+def admin(m): return m.chat.type == 'private' and m.from_user and m.from_user.id == ADMIN
+
+def write(sql, args=()):
+    with db: return db.execute(sql,args)
+
+def get(i): return db.execute('SELECT * FROM voices WHERE id=?',(i,)).fetchone()
+
+def rows(): return db.execute('SELECT * FROM voices ORDER BY uses DESC,id').fetchall()
+
+@dp.message(CommandStart(), F.chat.type == 'private')
+async def start(m:Message,state:FSMContext):
+    await state.clear()
+    await m.answer('Голосовая библиотека. /list — список, /random — случайное, /top — популярные. В любом чате введите @имя_бота и пробел.',reply_markup=MENU if admin(m) else None)
+
+@dp.message(Command('admin'), F.chat.type=='private', F.from_user.id==ADMIN)
+async def panel(m:Message,state:FSMContext):
+    await state.clear(); await m.answer('Управление библиотекой',reply_markup=MENU)
+
+@dp.message(F.chat.type=='private', F.from_user.id==ADMIN, F.text=='Отмена')
+@dp.message(Command('cancel'), F.chat.type=='private', F.from_user.id==ADMIN)
+async def cancel(m:Message,state:FSMContext):
+    await state.clear(); await m.answer('Отменено.',reply_markup=MENU)
+
+@dp.message(F.chat.type=='private', F.from_user.id==ADMIN, F.text=='➕ Добавить')
+async def add(m:Message,state:FSMContext):
+    await state.clear(); await state.set_state(Edit.voice); await m.answer('Пришлите или перешлите голосовое сообщение.')
+
+@dp.message(Edit.voice,F.chat.type=='private',F.from_user.id==ADMIN,F.voice)
+async def receive(m:Message,state:FSMContext):
+    if db.execute('SELECT 1 FROM voices WHERE unique_id=?',(m.voice.file_unique_id,)).fetchone():
+        await m.answer('Такое голосовое уже есть. Пришлите другое.'); return
+    await state.update_data(file_id=m.voice.file_id,unique_id=m.voice.file_unique_id); await state.set_state(Edit.title); await m.answer('Введите название (до 200 символов).')
+
+@dp.message(Edit.title,F.chat.type=='private',F.from_user.id==ADMIN,F.text)
+async def title(m:Message,state:FSMContext):
+    t=m.text.strip()
+    if not 1<=len(t)<=200: await m.answer('Название должно содержать 1–200 символов.'); return
+    d=await state.get_data()
+    try: i=write('INSERT INTO voices(file_id,unique_id,title) VALUES(?,?,?)',(d['file_id'],d['unique_id'],t)).lastrowid
+    except sqlite3.IntegrityError: await state.clear(); await m.answer('Дубликат.'); return
+    await state.clear(); await m.answer(f'Добавлено: /{i} — {t}',reply_markup=MENU)
+
+@dp.message(F.chat.type=='private',F.from_user.id==ADMIN,F.text.in_({'✏️ Переименовать','🔄 Заменить','🗑 Удалить'}))
+async def edit(m:Message,state:FSMContext):
+    await state.clear(); await state.update_data(action=m.text); await state.set_state(Edit.delete); await m.answer('Введите номер записи, например 12.')
+
+@dp.message(Edit.delete,F.chat.type=='private',F.from_user.id==ADMIN,F.text)
+async def choose(m:Message,state:FSMContext):
+    s=m.text.strip().lstrip('/')
+    r=get(int(s)) if re.fullmatch(r'[0-9]{1,15}',s) else None
+    if not r: await m.answer('Запись не найдена.'); return
+    d=await state.get_data(); await state.update_data(id=r['id'])
+    if d['action']=='✏️ Переименовать': await state.set_state(Edit.rename); await m.answer('Введите новое название.')
+    elif d['action']=='🔄 Заменить': await state.set_state(Edit.replace); await m.answer('Пришлите новое голосовое.')
+    else: await state.set_state(Edit.confirm); await m.answer(f"Удалить /{r['id']} — {r['title']}? Напишите УДАЛИТЬ или Отмена.")
+
+@dp.message(Edit.rename,F.chat.type=='private',F.from_user.id==ADMIN,F.text)
+async def rename(m:Message,state:FSMContext):
+    t=m.text.strip()
+    if not 1<=len(t)<=200: await m.answer('Название: 1–200 символов.'); return
+    d=await state.get_data(); write('UPDATE voices SET title=? WHERE id=?',(t,d['id'])); await state.clear(); await m.answer('Название обновлено.')
+
+@dp.message(Edit.replace,F.chat.type=='private',F.from_user.id==ADMIN,F.voice)
+async def replace(m:Message,state:FSMContext):
+    d=await state.get_data()
+    try: write('UPDATE voices SET file_id=?,unique_id=? WHERE id=?',(m.voice.file_id,m.voice.file_unique_id,d['id']))
+    except sqlite3.IntegrityError: await m.answer('Такое голосовое уже есть.'); return
+    await state.clear(); await m.answer('Запись заменена.')
+
+@dp.message(Edit.confirm,F.chat.type=='private',F.from_user.id==ADMIN,F.text=='УДАЛИТЬ')
+async def delete(m:Message,state:FSMContext):
+    d=await state.get_data(); write('DELETE FROM voices WHERE id=?',(d['id'],)); await state.clear(); await m.answer('Удалено.')
+
+@dp.message(F.chat.type=='private',F.from_user.id==ADMIN,F.text=='💾 Резервная копия')
+async def backup(m:Message):
+    payload={'version':1,'voices':[dict(r) for r in rows()], 'sequence':db.execute("SELECT seq FROM sqlite_sequence WHERE name='voices'").fetchone()}
+    payload['sequence']=payload['sequence'][0] if payload['sequence'] else 0
+    await m.answer_document(BufferedInputFile(json.dumps(payload,ensure_ascii=False).encode(),filename='voices-backup.json'))
+
+@dp.message(F.chat.type=='private',F.from_user.id==ADMIN,F.text=='📥 Восстановить')
+async def restore_prompt(m:Message,state:FSMContext):
+    await state.clear(); await state.set_state(Edit.restore); await m.answer('Пришлите JSON-копию. Восстановление разрешено только в пустую базу.')
+
+@dp.message(Edit.restore,F.chat.type=='private',F.from_user.id==ADMIN,F.document)
+async def restore(m:Message,state:FSMContext,bot:Bot):
+    if rows(): await m.answer('База не пуста. Восстановление отменено.'); await state.clear(); return
+    if not m.document.file_size or m.document.file_size>5_000_000: await m.answer('Файл слишком большой.'); return
+    try:
+        f=await bot.download(m.document); p=json.load(f)
+        if p['version']!=1 or not isinstance(p['voices'],list): raise ValueError()
+        vals=[]
+        for r in p['voices']:
+            i,u=r['id'],r['uses']; t,a,b=r['title'],r['file_id'],r['unique_id']
+            if type(i)!=int or not 0<i<10**15 or type(u)!=int or not 0<=u<10**15 or not all(isinstance(x,str) and 0<len(x)<=n for x,n in [(t,200),(a,1024),(b,1024)]): raise ValueError()
+            vals.append((i,a,b,t,u))
+        seq=p['sequence']
+        if type(seq)!=int or not 0<=seq<10**15: raise ValueError()
+        with db:
+            if rows(): raise ValueError()
+            db.executemany('INSERT INTO voices(id,file_id,unique_id,title,uses) VALUES(?,?,?,?,?)',vals)
+            seq=max([seq]+[v[0] for v in vals]); db.execute("DELETE FROM sqlite_sequence WHERE name='voices'"); db.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('voices',?)",(seq,))
+    except Exception: await m.answer('Не удалось восстановить: неверная копия или ошибка загрузки.'); return
+    await state.clear(); await m.answer(f'Восстановлено записей: {len(vals)}. Используйте копию от этого же бота.')
+
+@dp.message(F.chat.type=='private',F.from_user.id==ADMIN,F.text=='📊 Статистика')
+async def stats(m:Message):
+    r=rows(); await m.answer(f'Записей: {len(r)}\nОтправлений и инлайн-выборов: {sum(x["uses"] for x in r)}')
+
+async def listing(m,top=False):
+    r=rows(); r=r[:10] if top else sorted(r,key=lambda x:x['id'])
+    if not r: await m.answer('Библиотека пока пуста.'); return
+    chunk=''
+    for x in r:
+        line=f"/{x['id']} — {x['title']} ({x['uses']})\n"
+        if len(chunk)+len(line)>3500: await m.answer(chunk); chunk=''
+        chunk+=line
+    if chunk: await m.answer(chunk)
+
+@dp.message(Command('list','voices'))
+@dp.message(F.chat.type=='private',F.from_user.id==ADMIN,F.text=='📋 Список')
+async def list_cmd(m:Message): await listing(m)
+
+@dp.message(Command('top'))
+async def top(m:Message): await listing(m,True)
+
+async def send(m,r):
+    if not r: await m.answer('Голосовое не найдено.'); return
+    await m.answer_voice(r['file_id']); write('UPDATE voices SET uses=uses+1 WHERE id=?',(r['id'],))
+
+@dp.message(Command('random','randomvoice'))
+async def random_voice(m:Message): await send(m,db.execute('SELECT * FROM voices ORDER BY RANDOM() LIMIT 1').fetchone())
+
+@dp.message(F.text.regexp(r'^/[0-9]{1,15}(?:@[A-Za-z0-9_]+)?$'))
+async def number(m:Message,bot:Bot):
+    cmd=m.text[1:].split('@');
+    if len(cmd)>1 and cmd[1].lower()!=(await bot.me()).username.lower(): return
+    await send(m,get(int(cmd[0])))
+
+@dp.inline_query()
+async def inline(q:InlineQuery):
+    query=q.query.strip().casefold(); offset=int(q.offset) if q.offset.isascii() and q.offset.isdigit() and len(q.offset)<8 else 0
+    matches=[r for r in rows() if query in r['title'].casefold() or query==str(r['id'])]
+    page=matches[offset:offset+50]
+    await q.answer([InlineQueryResultCachedVoice(id=str(r['id']),voice_file_id=r['file_id'],title=r['title']) for r in page],cache_time=0,next_offset=str(offset+50) if offset+50<len(matches) else '')
+
+@dp.chosen_inline_result()
+async def chosen(c:ChosenInlineResult):
+    if re.fullmatch(r'[0-9]{1,15}',c.result_id): write('UPDATE voices SET uses=uses+1 WHERE id=?',(int(c.result_id),))
+
+async def main():
+    bot=Bot(TOKEN)
+    try:
+        await bot.delete_webhook(drop_pending_updates=False)
+        await dp.start_polling(bot,allowed_updates=dp.resolve_used_update_types())
+    finally: db.close()
+
+if __name__=='__main__':
+    logging.basicConfig(level=logging.WARNING)
+    asyncio.run(main())
