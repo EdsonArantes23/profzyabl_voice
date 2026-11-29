@@ -37,7 +37,7 @@ class Edit(StatesGroup):
     restore = State()
     clear_all = State()
 
-MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='➕ Добавить'), KeyboardButton(text='✏️ Переименовать')],[KeyboardButton(text='🔄 Заменить'),KeyboardButton(text='🗑 Удалить')],[KeyboardButton(text='📋 Список'),KeyboardButton(text='📊 Статистика')],[KeyboardButton(text='💾 Резервная копия'),KeyboardButton(text='📥 Восстановить')],[KeyboardButton(text='👤 Изменить автора')],[KeyboardButton(text='🧹 Очистить базу')],[KeyboardButton(text='Отмена')]],resize_keyboard=True)
+MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='➕ Добавить'), KeyboardButton(text='✏️ Переименовать')],[KeyboardButton(text='🔄 Заменить'),KeyboardButton(text='🗑 Удалить')],[KeyboardButton(text='📋 Список'),KeyboardButton(text='📊 Статистика')],[KeyboardButton(text='💾 Резервная копия'),KeyboardButton(text='📥 Восстановить')],[KeyboardButton(text='👤 Изменить автора')],[KeyboardButton(text='🧹 Очистить базу')],[KeyboardButton(text='📄 Выгрузить список TXT')],[KeyboardButton(text='Отмена')]],resize_keyboard=True)
 
 def admin(m): return m.chat.type == 'private' and m.from_user and m.from_user.id == ADMIN
 
@@ -88,6 +88,21 @@ async def clear_confirm(m:Message,state:FSMContext):
         await m.answer('База изменилась во время отправки копии. Очистка отменена. Повторите операцию.',reply_markup=MENU)
     else:
         await m.answer('База очищена. Следующая запись получит номер /1.',reply_markup=MENU)
+
+def export_list_bytes():
+    records = db.execute('SELECT id,title,author,uses FROM voices ORDER BY id').fetchall()
+    lines = []
+    for r in records:
+        title = ' '.join(r['title'].split())
+        author = ' '.join(r['author'].split())
+        suffix = f" [{author}]" if author else ''
+        lines.append(f"/{r['id']} — {title}{suffix} ({r['uses']})")
+    return ('\n'.join(lines) + ('\n' if lines else '')).encode('utf-8-sig')
+
+@dp.message(F.chat.type=='private', F.from_user.id==ADMIN, F.text=='📄 Выгрузить список TXT')
+async def export_list(m:Message,state:FSMContext):
+    await state.clear()
+    await m.answer_document(BufferedInputFile(export_list_bytes(),filename='voices-list.txt'),reply_markup=MENU)
 
 @dp.message(F.chat.type=='private', F.from_user.id==ADMIN, F.text=='➕ Добавить')
 async def add(m:Message,state:FSMContext):
