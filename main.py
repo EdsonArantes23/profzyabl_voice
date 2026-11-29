@@ -7,8 +7,9 @@ import tempfile
 import json
 from pathlib import Path
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
-from aiogram.types import (Message, InlineQuery, InlineQueryResultCachedVoice, ChosenInlineResult, ReplyKeyboardMarkup, KeyboardButton, BufferedInputFile)
+from aiogram.types import (Message, InlineQuery, InlineQueryResultCachedVoice, InlineQueryResultCachedDocument, ChosenInlineResult, ReplyKeyboardMarkup, KeyboardButton, BufferedInputFile)
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -220,7 +221,20 @@ async def inline(q:InlineQuery):
     query=q.query.strip().casefold(); offset=int(q.offset) if q.offset.isascii() and q.offset.isdigit() and len(q.offset)<8 else 0
     matches=[r for r in rows() if matches_query(r,query)]
     page=matches[offset:offset+50]
-    await q.answer([InlineQueryResultCachedVoice(id=str(r['id']),voice_file_id=r['file_id'],title=inline_title(r)) for r in page],cache_time=0,next_offset=str(offset+50) if offset+50<len(matches) else '')
+    options = dict(cache_time=0, next_offset=str(offset+50) if offset+50<len(matches) else '')
+    try:
+        await q.answer([
+            InlineQueryResultCachedDocument(
+                id=str(r['id']), document_file_id=r['file_id'], title=r['title'],
+                description=f"{r['author']} · ♪ {r['uses']}" if r['author'] else f"♪ {r['uses']}"
+            ) for r in page
+        ], **options)
+    except TelegramBadRequest:
+        logging.warning('CachedDocument inline answer rejected; trying CachedVoice')
+        await q.answer([
+            InlineQueryResultCachedVoice(id=str(r['id']), voice_file_id=r['file_id'], title=inline_title(r))
+            for r in page
+        ], **options)
 
 @dp.chosen_inline_result()
 async def chosen(c:ChosenInlineResult):
