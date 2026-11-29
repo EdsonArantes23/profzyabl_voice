@@ -35,8 +35,9 @@ class Edit(StatesGroup):
     confirm = State()
     replace = State()
     restore = State()
+    clear_all = State()
 
-MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='➕ Добавить'), KeyboardButton(text='✏️ Переименовать')],[KeyboardButton(text='🔄 Заменить'),KeyboardButton(text='🗑 Удалить')],[KeyboardButton(text='📋 Список'),KeyboardButton(text='📊 Статистика')],[KeyboardButton(text='💾 Резервная копия'),KeyboardButton(text='📥 Восстановить')],[KeyboardButton(text='👤 Изменить автора')],[KeyboardButton(text='Отмена')]],resize_keyboard=True)
+MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='➕ Добавить'), KeyboardButton(text='✏️ Переименовать')],[KeyboardButton(text='🔄 Заменить'),KeyboardButton(text='🗑 Удалить')],[KeyboardButton(text='📋 Список'),KeyboardButton(text='📊 Статистика')],[KeyboardButton(text='💾 Резервная копия'),KeyboardButton(text='📥 Восстановить')],[KeyboardButton(text='👤 Изменить автора')],[KeyboardButton(text='🧹 Очистить базу')],[KeyboardButton(text='Отмена')]],resize_keyboard=True)
 
 def admin(m): return m.chat.type == 'private' and m.from_user and m.from_user.id == ADMIN
 
@@ -60,6 +61,33 @@ async def panel(m:Message,state:FSMContext):
 @dp.message(Command('cancel'), F.chat.type=='private', F.from_user.id==ADMIN)
 async def cancel(m:Message,state:FSMContext):
     await state.clear(); await m.answer('Отменено.',reply_markup=MENU)
+
+@dp.message(F.chat.type=='private',F.from_user.id==ADMIN,F.text=='🧹 Очистить базу')
+async def clear_prompt(m:Message,state:FSMContext):
+    await state.clear()
+    await state.set_state(Edit.clear_all)
+    await m.answer(f'Будут удалены все записи ({len(rows())}), названия, авторы и статистика. Перед удалением будет отправлена резервная копия. Для подтверждения напишите ОЧИСТИТЬ ВСЮ БАЗУ или Отмена.')
+
+@dp.message(Edit.clear_all,F.chat.type=='private',F.from_user.id==ADMIN,F.text=='ОЧИСТИТЬ ВСЮ БАЗУ')
+async def clear_confirm(m:Message,state:FSMContext):
+    snapshot=backup_bytes()
+    try:
+        await m.answer_document(BufferedInputFile(snapshot,filename='voices-before-clear.json'))
+    except Exception:
+        await m.answer('Не удалось отправить резервную копию. База не очищена.')
+        return
+    # Do not erase changes made while the backup was being sent.
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        changed=backup_bytes()!=snapshot
+        if not changed:
+            db.execute('DELETE FROM voices')
+            db.execute("DELETE FROM sqlite_sequence WHERE name='voices'")
+    await state.clear()
+    if changed:
+        await m.answer('База изменилась во время отправки копии. Очистка отменена. Повторите операцию.',reply_markup=MENU)
+    else:
+        await m.answer('База очищена. Следующая запись получит номер /1.',reply_markup=MENU)
 
 @dp.message(F.chat.type=='private', F.from_user.id==ADMIN, F.text=='➕ Добавить')
 async def add(m:Message,state:FSMContext):
@@ -138,11 +166,15 @@ async def replace(m:Message,state:FSMContext):
 async def delete(m:Message,state:FSMContext):
     d=await state.get_data(); write('DELETE FROM voices WHERE id=?',(d['id'],)); await state.clear(); await m.answer('Удалено.')
 
+def backup_bytes():
+    payload={'version':2,'voices':[dict(r) for r in rows()]}
+    seq=db.execute("SELECT seq FROM sqlite_sequence WHERE name='voices'").fetchone()
+    payload['sequence']=seq[0] if seq else 0
+    return json.dumps(payload,ensure_ascii=False).encode()
+
 @dp.message(F.chat.type=='private',F.from_user.id==ADMIN,F.text=='💾 Резервная копия')
 async def backup(m:Message):
-    payload={'version':2,'voices':[dict(r) for r in rows()], 'sequence':db.execute("SELECT seq FROM sqlite_sequence WHERE name='voices'").fetchone()}
-    payload['sequence']=payload['sequence'][0] if payload['sequence'] else 0
-    await m.answer_document(BufferedInputFile(json.dumps(payload,ensure_ascii=False).encode(),filename='voices-backup.json'))
+    await m.answer_document(BufferedInputFile(backup_bytes(),filename='voices-backup.json'))
 
 @dp.message(F.chat.type=='private',F.from_user.id==ADMIN,F.text=='📥 Восстановить')
 async def restore_prompt(m:Message,state:FSMContext):
