@@ -12,7 +12,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import (Message, InlineQuery, InlineQueryResultCachedVoice, InlineQueryResultCachedDocument, ChosenInlineResult, ReplyKeyboardMarkup, KeyboardButton, BufferedInputFile)
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
 
 TOKEN = os.environ['BOT_TOKEN']
 ADMIN = int(os.environ['ADMIN_ID'])
@@ -24,7 +24,7 @@ db.execute('CREATE TABLE IF NOT EXISTS voices (id INTEGER PRIMARY KEY AUTOINCREM
 with db:
     if 'author' not in {r['name'] for r in db.execute('PRAGMA table_info(voices)')}:
         db.execute("ALTER TABLE voices ADD COLUMN author TEXT NOT NULL DEFAULT ''")
-dp = Dispatcher(storage=MemoryStorage())
+dp = Dispatcher(storage=MemoryStorage(), events_isolation=SimpleEventIsolation())
 class Edit(StatesGroup):
     voice = State()
     title = State()
@@ -36,8 +36,10 @@ class Edit(StatesGroup):
     replace = State()
     restore = State()
     clear_all = State()
+    bulk = State()
+    bulk_author = State()
 
-MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='➕ Добавить'), KeyboardButton(text='✏️ Переименовать')],[KeyboardButton(text='🔄 Заменить'),KeyboardButton(text='🗑 Удалить')],[KeyboardButton(text='📋 Список'),KeyboardButton(text='📊 Статистика')],[KeyboardButton(text='💾 Резервная копия'),KeyboardButton(text='📥 Восстановить')],[KeyboardButton(text='👤 Изменить автора')],[KeyboardButton(text='🧹 Очистить базу')],[KeyboardButton(text='📄 Выгрузить список TXT')],[KeyboardButton(text='Отмена')]],resize_keyboard=True)
+MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='➕ Добавить'), KeyboardButton(text='✏️ Переименовать')],[KeyboardButton(text='🔄 Заменить'),KeyboardButton(text='🗑 Удалить')],[KeyboardButton(text='📋 Список'),KeyboardButton(text='📊 Статистика')],[KeyboardButton(text='💾 Резервная копия'),KeyboardButton(text='📥 Восстановить')],[KeyboardButton(text='👤 Изменить автора')],[KeyboardButton(text='🧹 Очистить базу')],[KeyboardButton(text='📄 Выгрузить список TXT')],[KeyboardButton(text='📥 Массовая загрузка')],[KeyboardButton(text='Отмена')]],resize_keyboard=True)
 
 def admin(m): return m.chat.type == 'private' and m.from_user and m.from_user.id == ADMIN
 
@@ -61,6 +63,74 @@ async def panel(m:Message,state:FSMContext):
 @dp.message(Command('cancel'), F.chat.type=='private', F.from_user.id==ADMIN)
 async def cancel(m:Message,state:FSMContext):
     await state.clear(); await m.answer('Отменено.',reply_markup=MENU)
+
+BULK_MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='🏁 Завершить загрузку')],[KeyboardButton(text='Отмена')]],resize_keyboard=True)
+
+@dp.message(F.chat.type=='private', F.from_user.id==ADMIN, F.text=='📥 Массовая загрузка')
+async def bulk_start(m:Message,state:FSMContext):
+    await state.clear()
+    await state.set_data({'items': [], 'duplicates': 0, 'missing': 0, 'invalid': 0})
+    await state.set_state(Edit.bulk)
+    await m.answer('Перешлите голосовые одного автора с подписями. До завершения они не попадут в библиотеку. Максимум 5000 за партию. Затем нажмите 🏁 Завершить загрузку.',reply_markup=BULK_MENU)
+
+@dp.message(Edit.bulk,F.chat.type=='private',F.from_user.id==ADMIN,F.voice)
+async def bulk_receive(m:Message,state:FSMContext):
+    d=await state.get_data(); items=d['items']; v=m.voice
+    if any(x[1]==v.file_unique_id for x in items) or db.execute('SELECT 1 FROM voices WHERE unique_id=?',(v.file_unique_id,)).fetchone():
+        await state.update_data(duplicates=d['duplicates']+1); return
+    if len(items)>=5000:
+        await state.update_data(invalid=d['invalid']+1); return
+    t=' '.join((m.caption or '').split())
+    missing=not t
+    if missing: t=f'Без названия ({len(items)+1})'
+    items.append((v.file_id,v.file_unique_id,t[:200]))
+    await state.update_data(items=items,missing=d['missing']+int(missing))
+    if len(items)==1 or len(items)%25==0:
+        await m.answer(f'Принято голосовых: {len(items)}. Продолжайте или завершите загрузку.')
+
+@dp.message(Edit.bulk,F.chat.type=='private',F.from_user.id==ADMIN,F.text=='🏁 Завершить загрузку')
+async def bulk_finish(m:Message,state:FSMContext):
+    d=await state.get_data()
+    if not d['items']:
+        await m.answer(f"Нет новых голосовых. Дубликатов: {d['duplicates']}. Пришлите записи или нажмите Отмена."); return
+    await state.set_state(Edit.bulk_author)
+    await m.answer(f"Принято: {len(d['items'])}. Без подписи: {d['missing']}. Введите общего автора (до 80 символов) или Пропустить.",reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='Пропустить'),KeyboardButton(text='Отмена')]],resize_keyboard=True))
+
+def save_bulk(items,author):
+    added=duplicates=0
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        occupied={r['id'] for r in db.execute('SELECT id FROM voices')}
+        i=1
+        for file_id,unique_id,title in items:
+            if db.execute('SELECT 1 FROM voices WHERE unique_id=?',(unique_id,)).fetchone():
+                duplicates+=1; continue
+            while i in occupied: i+=1
+            db.execute('INSERT INTO voices(id,file_id,unique_id,title,author,uses) VALUES(?,?,?,?,?,0)',(i,file_id,unique_id,title,author))
+            occupied.add(i); added+=1
+    return added,duplicates
+
+@dp.message(Edit.bulk_author,F.chat.type=='private',F.from_user.id==ADMIN,F.text)
+async def bulk_save(m:Message,state:FSMContext):
+    a=m.text.strip()
+    if a.casefold()=='пропустить': a=''
+    elif not 1<=len(a)<=80:
+        await m.answer('Автор: 1–80 символов или Пропустить.'); return
+    d=await state.get_data()
+    try: added,duplicates=save_bulk(d['items'],a)
+    except sqlite3.Error:
+        logging.exception('Bulk save failed')
+        await m.answer('Ошибка базы. Партия не сохранена. Повторите ввод автора или нажмите Отмена.'); return
+    await state.clear()
+    await m.answer(f"Массовая загрузка завершена!\nАвтор: {a or 'Не указан'}\nДобавлено: {added}\nДубликатов: {duplicates+d['duplicates']}\nБез подписи (принято): {d['missing']}\nСверх лимита: {d['invalid']}",reply_markup=MENU)
+
+@dp.message(Edit.bulk,F.chat.type=='private',F.from_user.id==ADMIN)
+async def bulk_other(m:Message):
+    await m.answer('Пришлите именно голосовое сообщение или нажмите 🏁 Завершить загрузку / Отмена.')
+
+@dp.message(Edit.bulk_author,F.chat.type=='private',F.from_user.id==ADMIN)
+async def bulk_author_other(m:Message):
+    await m.answer('Сначала введите имя автора или нажмите Отмена.')
 
 @dp.message(F.chat.type=='private',F.from_user.id==ADMIN,F.text=='🧹 Очистить базу')
 async def clear_prompt(m:Message,state:FSMContext):
@@ -276,8 +346,8 @@ async def inline(q:InlineQuery):
                 description=f"{r['author']} · ♪ {r['uses']}" if r['author'] else f"♪ {r['uses']}"
             ) for r in page
         ], **options)
-    except TelegramBadRequest:
-        logging.warning('CachedDocument inline answer rejected; trying CachedVoice')
+    except TelegramBadRequest as exc:
+        logging.warning('CachedDocument inline answer rejected; trying CachedVoice: %s', exc.message)
         await q.answer([
             InlineQueryResultCachedVoice(id=str(r['id']), voice_file_id=r['file_id'], title=inline_title(r))
             for r in page
