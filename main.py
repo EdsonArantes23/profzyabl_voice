@@ -39,7 +39,7 @@ class Edit(StatesGroup):
     bulk = State()
     bulk_author = State()
 
-MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='➕ Добавить'), KeyboardButton(text='✏️ Переименовать')],[KeyboardButton(text='🔄 Заменить'),KeyboardButton(text='🗑 Удалить')],[KeyboardButton(text='📋 Список'),KeyboardButton(text='📊 Статистика')],[KeyboardButton(text='💾 Резервная копия'),KeyboardButton(text='📥 Восстановить')],[KeyboardButton(text='👤 Изменить автора')],[KeyboardButton(text='🧹 Очистить базу')],[KeyboardButton(text='📄 Выгрузить список TXT')],[KeyboardButton(text='📥 Массовая загрузка')],[KeyboardButton(text='Отмена')]],resize_keyboard=True)
+MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='➕ Добавить'), KeyboardButton(text='✏️ Переименовать')],[KeyboardButton(text='🔄 Заменить'),KeyboardButton(text='🗑 Удалить')],[KeyboardButton(text='📋 Список'),KeyboardButton(text='🏆 Топ голосовых')],[KeyboardButton(text='💾 Резервная копия'),KeyboardButton(text='📥 Восстановить')],[KeyboardButton(text='👤 Изменить автора')],[KeyboardButton(text='🧹 Очистить базу')],[KeyboardButton(text='📄 Выгрузить список TXT'),KeyboardButton(text='🏆 Выгрузить топ TXT')],[KeyboardButton(text='📥 Массовая загрузка')],[KeyboardButton(text='Отмена')]],resize_keyboard=True)
 
 def admin(m): return m.chat.type == 'private' and m.from_user and m.from_user.id == ADMIN
 
@@ -159,8 +159,8 @@ async def clear_confirm(m:Message,state:FSMContext):
     else:
         await m.answer('База очищена. Следующая запись получит номер /1.',reply_markup=MENU)
 
-def export_list_bytes():
-    records = db.execute('SELECT id,title,author,uses FROM voices ORDER BY id').fetchall()
+def export_list_bytes(top=False):
+    records = rows() if top else sorted(rows(), key=lambda r: r['id'])
     lines = []
     for r in records:
         title = ' '.join(r['title'].split())
@@ -288,9 +288,31 @@ async def restore(m:Message,state:FSMContext,bot:Bot):
     except Exception: await m.answer('Не удалось восстановить: неверная копия или ошибка загрузки.'); return
     await state.clear(); await m.answer(f'Восстановлено записей: {len(vals)}. Используйте копию от этого же бота.')
 
-@dp.message(F.chat.type=='private',F.from_user.id==ADMIN,F.text=='📊 Статистика')
+def ranking_text(records, limit=20):
+    if not records:
+        return 'Библиотека пока пуста.'
+    lines = ['🏆 Топ голосовых', f'🎙 Всего голосовых: {len(records)}', f'♪ Всего использований: {sum(r["uses"] for r in records)}', f'Показано: {min(limit, len(records))} из {len(records)}', '']
+    for i, r in enumerate(records[:limit], 1):
+        rank = {1:'🥇', 2:'🥈', 3:'🥉'}.get(i, f'{i}.')
+        lines.append(f'{rank} /{r["id"]} — {display_title(r)} ({r["uses"]})')
+    return '\n'.join(lines)
+
+async def send_ranking(m):
+    text = ranking_text(rows())
+    chunk = ''
+    for line in text.split('\n'):
+        if len((chunk + line).encode('utf-16-le')) // 2 > 3500:
+            await m.answer(chunk.rstrip()); chunk = ''
+        chunk += line + '\n'
+    if chunk.strip(): await m.answer(chunk.rstrip())
+
+@dp.message(F.chat.type=='private', F.from_user.id==ADMIN, F.text.in_({'🏆 Топ голосовых','📊 Статистика'}))
 async def stats(m:Message):
-    r=rows(); await m.answer(f'Записей: {len(r)}\nОтправлений и инлайн-выборов: {sum(x["uses"] for x in r)}')
+    await send_ranking(m)
+
+@dp.message(F.chat.type=='private', F.from_user.id==ADMIN, F.text=='🏆 Выгрузить топ TXT')
+async def export_top(m:Message):
+    await m.answer_document(BufferedInputFile(export_list_bytes(top=True), filename='voices-top.txt'), reply_markup=MENU)
 
 async def listing(m,top=False):
     r=rows(); r=r[:10] if top else sorted(r,key=lambda x:x['id'])
@@ -307,7 +329,7 @@ async def listing(m,top=False):
 async def list_cmd(m:Message): await listing(m)
 
 @dp.message(Command('top'))
-async def top(m:Message): await listing(m,True)
+async def top(m:Message): await send_ranking(m)
 
 async def send(m,r):
     if not r: await m.answer('Голосовое не найдено.'); return
