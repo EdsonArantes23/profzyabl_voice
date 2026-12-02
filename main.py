@@ -38,8 +38,9 @@ class Edit(StatesGroup):
     clear_all = State()
     bulk = State()
     bulk_author = State()
+    bulk_new_author = State()
 
-MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='➕ Добавить'), KeyboardButton(text='✏️ Переименовать')],[KeyboardButton(text='🔄 Заменить'),KeyboardButton(text='🗑 Удалить')],[KeyboardButton(text='📋 Список'),KeyboardButton(text='🏆 Топ голосовых')],[KeyboardButton(text='💾 Резервная копия'),KeyboardButton(text='📥 Восстановить')],[KeyboardButton(text='👤 Изменить автора')],[KeyboardButton(text='🧹 Очистить базу')],[KeyboardButton(text='📄 Выгрузить список TXT'),KeyboardButton(text='🏆 Выгрузить топ TXT')],[KeyboardButton(text='📥 Массовая загрузка')],[KeyboardButton(text='Отмена')]],resize_keyboard=True)
+MENU = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='➕ Добавить'), KeyboardButton(text='✏️ Переименовать')],[KeyboardButton(text='🔄 Заменить'),KeyboardButton(text='🗑 Удалить')],[KeyboardButton(text='📋 Список'),KeyboardButton(text='🏆 Топ голосовых')],[KeyboardButton(text='💾 Резервная копия'),KeyboardButton(text='📥 Восстановить')],[KeyboardButton(text='👤 Изменить автора')],[KeyboardButton(text='🧹 Очистить базу')],[KeyboardButton(text='📄 Выгрузить список TXT'),KeyboardButton(text='🏆 Выгрузить топ TXT')],[KeyboardButton(text='📥 Массовая загрузка')],[KeyboardButton(text='🏆 Топ авторов'),KeyboardButton(text='📄 Топ авторов TXT')],[KeyboardButton(text='Отмена')]],resize_keyboard=True)
 
 def admin(m): return m.chat.type == 'private' and m.from_user and m.from_user.id == ADMIN
 
@@ -88,13 +89,46 @@ async def bulk_receive(m:Message,state:FSMContext):
     if len(items)==1 or len(items)%25==0:
         await m.answer(f'Принято голосовых: {len(items)}. Продолжайте или завершите загрузку.')
 
+def author_key(name):
+    return ' '.join(name.split()).casefold()
+
+def author_ranking(records):
+    groups = {}
+    for r in sorted(records, key=lambda r: r['id']):
+        name = ' '.join(r['author'].split())
+        key = author_key(name)
+        if key not in groups:
+            groups[key] = [name, 0, 0]
+        groups[key][1] += 1
+        groups[key][2] += r['uses']
+    return sorted(groups.values(), key=lambda x: (-x[2], -x[1], x[0].casefold()))
+
+def canonical_author(name):
+    key = author_key(name)
+    return next((a for a, _, _ in author_ranking(rows()) if author_key(a)==key), ' '.join(name.split()))
+
+async def show_author_page(m, state, page=0):
+    authors = sorted((x for x in author_ranking(rows()) if x[0]), key=lambda x:x[0].casefold())
+    page = max(0, min(page, max(0,(len(authors)-1)//12)))
+    entries = authors[page*12:(page+1)*12]
+    choices = {f'{i+1}. {a} ({n})': a for i,(a,n,_) in enumerate(entries)}
+    await state.update_data(author_choices=choices, author_page=page)
+    keys = [[KeyboardButton(text=k)] for k in choices]
+    nav = []
+    if page: nav.append(KeyboardButton(text='⬅️ Авторы'))
+    if (page+1)*12<len(authors): nav.append(KeyboardButton(text='Авторы ➡️'))
+    if nav: keys.append(nav)
+    keys += [[KeyboardButton(text='➕ Новый автор'),KeyboardButton(text='Пропустить')],[KeyboardButton(text='Отмена')]]
+    await m.answer(f'Выберите автора или введите имя. Страница {page+1}/{max(1,(len(authors)+11)//12)}. В скобках — число голосовых.', reply_markup=ReplyKeyboardMarkup(keyboard=keys,resize_keyboard=True))
+
 @dp.message(Edit.bulk,F.chat.type=='private',F.from_user.id==ADMIN,F.text=='🏁 Завершить загрузку')
 async def bulk_finish(m:Message,state:FSMContext):
     d=await state.get_data()
     if not d['items']:
         await m.answer(f"Нет новых голосовых. Дубликатов: {d['duplicates']}. Пришлите записи или нажмите Отмена."); return
     await state.set_state(Edit.bulk_author)
-    await m.answer(f"Принято: {len(d['items'])}. Без подписи: {d['missing']}. Введите общего автора (до 80 символов) или Пропустить.",reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='Пропустить'),KeyboardButton(text='Отмена')]],resize_keyboard=True))
+    await m.answer(f"Принято: {len(d['items'])}. Без подписи: {d['missing']}.")
+    await show_author_page(m,state)
 
 def save_bulk(items,author):
     added=duplicates=0
@@ -111,12 +145,21 @@ def save_bulk(items,author):
     return added,duplicates
 
 @dp.message(Edit.bulk_author,F.chat.type=='private',F.from_user.id==ADMIN,F.text)
+@dp.message(Edit.bulk_new_author,F.chat.type=='private',F.from_user.id==ADMIN,F.text)
 async def bulk_save(m:Message,state:FSMContext):
+    d=await state.get_data()
     a=m.text.strip()
+    if await state.get_state()==Edit.bulk_author.state:
+        if a in ('⬅️ Авторы','Авторы ➡️'):
+            await show_author_page(m,state,d.get('author_page',0)+(-1 if a=='⬅️ Авторы' else 1)); return
+        if a=='➕ Новый автор':
+            await state.set_state(Edit.bulk_new_author)
+            await m.answer('Введите имя нового автора (до 80 символов).',reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text='Отмена')]],resize_keyboard=True)); return
+        a=d.get('author_choices',{}).get(a,a)
     if a.casefold()=='пропустить': a=''
     elif not 1<=len(a)<=80:
         await m.answer('Автор: 1–80 символов или Пропустить.'); return
-    d=await state.get_data()
+    a=canonical_author(a)
     try: added,duplicates=save_bulk(d['items'],a)
     except sqlite3.Error:
         logging.exception('Bulk save failed')
@@ -313,6 +356,24 @@ async def stats(m:Message):
 @dp.message(F.chat.type=='private', F.from_user.id==ADMIN, F.text=='🏆 Выгрузить топ TXT')
 async def export_top(m:Message):
     await m.answer_document(BufferedInputFile(export_list_bytes(top=True), filename='voices-top.txt'), reply_markup=MENU)
+
+def author_top_text(records, limit=None):
+    ranking=author_ranking(records)
+    if not ranking: return 'Библиотека пока пуста.'
+    lines=['🏆 Топ авторов', f'Авторов: {sum(bool(a) for a,_,_ in ranking)}', f'Голосовых: {len(records)}', f'Всего использований: {sum(r["uses"] for r in records)}', '']
+    for i,(a,n,u) in enumerate(ranking[:limit],1):
+        rank={1:'🥇',2:'🥈',3:'🥉'}.get(i,f'{i}.')
+        lines.append(f'{rank} {a or "Без автора"} — ♪ {u} | Голосовых: {n}')
+    return '\n'.join(lines)
+
+@dp.message(F.chat.type=='private',F.from_user.id==ADMIN,F.text=='🏆 Топ авторов')
+async def top_authors(m:Message):
+    text=author_top_text(rows(),20)
+    await m.answer(text)
+
+@dp.message(F.chat.type=='private',F.from_user.id==ADMIN,F.text=='📄 Топ авторов TXT')
+async def export_authors(m:Message):
+    await m.answer_document(BufferedInputFile(author_top_text(rows()).encode('utf-8-sig'),filename='authors-top.txt'),reply_markup=MENU)
 
 async def listing(m,top=False):
     r=rows(); r=r[:10] if top else sorted(r,key=lambda x:x['id'])
